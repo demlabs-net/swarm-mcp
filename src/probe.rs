@@ -299,6 +299,9 @@ fn expected_resources(config: &Config, role: &str) -> BTreeSet<String> {
     {
         resources.insert("swarm://activity".to_string());
     }
+    if config.scratch_dir.join(role).is_dir() {
+        resources.insert("swarm://files".to_string());
+    }
     resources
 }
 

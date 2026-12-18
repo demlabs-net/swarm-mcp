@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::UNIX_EPOCH};
 
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -295,8 +295,119 @@ impl RoleMcp {
                     .with_mime_type("application/json"),
             );
         }
+        // XP58 item 3 (mgr order 18.12): a role may read ONLY its own scratch
+        // outputs. The root is built from the authenticated role name, so
+        // cross-role reads are impossible by construction.
+        if self.state.config.scratch_dir.join(&self.role).is_dir() {
+            resources.push(
+                Resource::new("swarm://files", "files")
+                    .with_title("Role scratch outputs")
+                    .with_description(
+                        "Files this role wrote under its own scratch directory (read-only). Read one file: swarm://files/<name>. Other roles' scratch is never exposed.",
+                    )
+                    .with_mime_type("application/json"),
+            );
+        }
         resources.sort_by(|left, right| left.uri.cmp(&right.uri));
         resources
+    }
+
+    fn scratch_root(&self) -> std::path::PathBuf {
+        self.state.config.scratch_dir.join(&self.role)
+    }
+
+    async fn own_scratch_listing(&self) -> Result<Value, McpError> {
+        let mut read_dir = match tokio::fs::read_dir(self.scratch_root()).await {
+            Ok(read_dir) => read_dir,
+            Err(_) => {
+                return Err(McpError::resource_not_found(
+                    format!("scratch directory for role '{}' is not available", self.role),
+                    None,
+                ));
+            }
+        };
+        let mut files = Vec::new();
+        while let Some(entry) = read_dir.next_entry().await.map_err(|error| {
+            McpError::new(ErrorCode::INTERNAL_ERROR, error.to_string(), None)
+        })? {
+            let metadata = entry.metadata().await.map_err(|error| {
+                McpError::new(ErrorCode::INTERNAL_ERROR, error.to_string(), None)
+            })?;
+            if !metadata.is_file() {
+                continue;
+            }
+            if files.len() >= 500 {
+                break;
+            }
+            let modified_ms = metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map(|elapsed| elapsed.as_millis() as i64)
+                .unwrap_or_default();
+            files.push(json!({
+                "name": entry.file_name().to_string_lossy().to_string(),
+                "size_bytes": metadata.len(),
+                "modified_ms": modified_ms,
+            }));
+        }
+        files.sort_by(|left, right| {
+            left.get("name")
+                .and_then(Value::as_str)
+                .cmp(&right.get("name").and_then(Value::as_str))
+        });
+        Ok(json!({
+            "role": self.role,
+            "count": files.len(),
+            "files": files,
+        }))
+    }
+
+    async fn read_own_scratch_file(&self, name: &str) -> Result<String, McpError> {
+        let invalid = McpError::new(ErrorCode::INVALID_PARAMS, "invalid scratch file name", None);
+        if name.is_empty()
+            || name.len() > 255
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.chars().any(char::is_control)
+        {
+            return Err(invalid);
+        }
+        let not_found = || {
+            McpError::resource_not_found(
+                format!("file '{name}' is not available in the scratch of role '{}'", self.role),
+                None,
+            )
+        };
+        let root = self.scratch_root();
+        let root_canonical = tokio::fs::canonicalize(&root)
+            .await
+            .map_err(|_| not_found())?;
+        let file_canonical = tokio::fs::canonicalize(root.join(name))
+            .await
+            .map_err(|_| not_found())?;
+        if !file_canonical.starts_with(&root_canonical) {
+            return Err(invalid);
+        }
+        let metadata = tokio::fs::metadata(&file_canonical)
+            .await
+            .map_err(|_| not_found())?;
+        if !metadata.is_file() {
+            return Err(not_found());
+        }
+        const MAX_BYTES: u64 = 8 * 1024 * 1024;
+        if metadata.len() > MAX_BYTES {
+            return Err(McpError::new(
+                ErrorCode::INVALID_PARAMS,
+                format!("scratch file '{name}' exceeds the 8 MB read limit"),
+                None,
+            ));
+        }
+        let bytes = tokio::fs::read(&file_canonical)
+            .await
+            .map_err(|error| McpError::new(ErrorCode::INTERNAL_ERROR, error.to_string(), None))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn hierarchy(&self) -> Value {
@@ -523,6 +634,22 @@ impl ServerHandler for RoleMcp {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
+        if request.uri.as_str() == "swarm://files" {
+            let listing = self.own_scratch_listing().await?;
+            let text = serde_json::to_string_pretty(&listing).map_err(internal_error)?;
+            return Ok(ReadResourceResult::new(vec![
+                ResourceContents::text(text, request.uri).with_mime_type("application/json"),
+            ])
+            .into());
+        }
+        if let Some(name) = request.uri.as_str().strip_prefix("swarm://files/") {
+            let text = self.read_own_scratch_file(name).await?;
+            return Ok(ReadResourceResult::new(vec![
+                ResourceContents::text(text, request.uri)
+                    .with_mime_type("text/plain; charset=utf-8"),
+            ])
+            .into());
+        }
         if !self
             .resources()
             .iter()

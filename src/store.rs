@@ -491,6 +491,14 @@ impl Store {
                     .await?;
             }
         }
+        if !Self::has_column(&mut tx, "dispatches", "correlation_id").await? {
+            sqlx::query("ALTER TABLE dispatches ADD COLUMN correlation_id TEXT")
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("CREATE INDEX IF NOT EXISTS dispatches_correlation_idx ON dispatches(sender, kind, correlation_id, created_ms DESC)")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS delivery_control(id INTEGER PRIMARY KEY CHECK(id=1),generation TEXT)").execute(&mut *tx).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS telegram_input_generation(update_id INTEGER PRIMARY KEY,generation TEXT)").execute(&mut *tx).await?;
         if !Self::has_column(&mut tx, "telegram_input_generation", "consumed").await? {
@@ -1296,6 +1304,7 @@ impl Store {
             targets,
             idempotency_key,
             fingerprint,
+            None,
             rate_limit,
             rate_window,
             Duration::ZERO,
@@ -1320,6 +1329,7 @@ impl Store {
         targets: &[String],
         idempotency_key: Option<&str>,
         fingerprint: &str,
+        correlation_id: Option<&str>,
         rate_limit: i64,
         rate_window: Duration,
         duplicate_window: Duration,
@@ -1438,6 +1448,51 @@ impl Store {
                 }
             }
         }
+        // XP58 item 2 (mgr order 18.12): one correlation = one run. While the
+        // newest non-failed dispatch for this (sender, kind, correlation_id)
+        // is still unconsumed (pending, or its delivery still sits in the
+        // durable per-recipient FIFO), a repeat must not queue a second run
+        // for the same event. Once it is consumed, a new dispatch carrying
+        // the same correlation is a new message and proceeds — correlations
+        // are legitimately reused across sequential wakes of one podborka.
+        if let Some(corr) = correlation_id.map(str::trim).filter(|value| !value.is_empty()) {
+            if !duplicate_window.is_zero() {
+                let duplicate_window_ms =
+                    i64::try_from(duplicate_window.as_millis()).unwrap_or(i64::MAX);
+                let corr_cutoff = now.saturating_sub(duplicate_window_ms);
+                if let Some(row) = sqlx::query(
+                    r#"SELECT d.id, d.result_json,
+                              CASE WHEN d.status = 'pending' OR EXISTS (
+                                SELECT 1 FROM delivery_outbox q
+                                WHERE q.dispatch_id = d.id AND q.status = 'pending'
+                              ) THEN 1 ELSE 0 END AS unconsumed
+                       FROM dispatches d
+                       WHERE d.sender = ? AND d.kind = ? AND d.correlation_id = ?
+                         AND d.status != 'failed' AND d.created_ms >= ?
+                         AND d.generation IS ? AND d.generation_revoked = 0
+                       ORDER BY d.created_ms DESC LIMIT 1"#,
+                )
+                .bind(sender)
+                .bind(kind)
+                .bind(corr)
+                .bind(corr_cutoff)
+                .bind(&self.generation)
+                .fetch_optional(&mut *tx)
+                .await?
+                {
+                    if row.get::<i64, _>("unconsumed") == 1 {
+                        let existing_id = row.get::<String, _>("id");
+                        let result = row.try_get::<Option<String>, _>("result_json")?;
+                        return Ok(match result {
+                            Some(value) => Reservation::Existing(serde_json::from_str(&value)?),
+                            None => Reservation::Pending {
+                                dispatch_id: existing_id,
+                            },
+                        });
+                    }
+                }
+            }
+        }
         let window_ms = i64::try_from(rate_window.as_millis()).unwrap_or(i64::MAX);
         let cutoff = now.saturating_sub(window_ms);
         sqlx::query("DELETE FROM rate_events WHERE created_ms < ?")
@@ -1468,8 +1523,8 @@ impl Store {
             .await?;
         sqlx::query(
             r#"INSERT INTO dispatches
-               (id, sender, kind, idempotency_key, fingerprint, status, created_ms, updated_ms, generation)
-               VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)"#,
+               (id, sender, kind, idempotency_key, fingerprint, status, created_ms, updated_ms, generation, correlation_id)
+               VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)"#,
         )
         .bind(id)
         .bind(sender)
@@ -1479,6 +1534,7 @@ impl Store {
         .bind(now)
         .bind(now)
         .bind(&self.generation)
+        .bind(correlation_id.map(str::trim).filter(|value| !value.is_empty()))
         .execute(&mut *tx)
         .await?;
         for target in targets {
@@ -2835,7 +2891,8 @@ const SCHEMA: &[&str] = &[
          updated_ms INTEGER NOT NULL,
          telegram_chat_id INTEGER,
          telegram_message_id INTEGER,
-         telegram_thread_id INTEGER
+         telegram_thread_id INTEGER,
+         correlation_id TEXT
        )"#,
     "CREATE UNIQUE INDEX IF NOT EXISTS dispatches_idempotency_idx ON dispatches(sender, kind, idempotency_key) WHERE idempotency_key IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS dispatches_sender_idx ON dispatches(sender, created_ms DESC)",
@@ -4861,6 +4918,7 @@ mod tests {
                     &targets,
                     None,
                     fingerprint,
+                    None,
                     100,
                     Duration::from_secs(60),
                     Duration::from_secs(600),
@@ -4894,6 +4952,7 @@ mod tests {
                 &targets,
                 None,
                 fingerprint,
+                None,
                 100,
                 Duration::from_secs(60),
                 Duration::from_secs(600),
@@ -4931,6 +4990,7 @@ mod tests {
                 &targets,
                 None,
                 fingerprint,
+                None,
                 100,
                 Duration::from_secs(60),
                 Duration::from_secs(600),
@@ -4955,6 +5015,7 @@ mod tests {
                 &targets,
                 None,
                 fingerprint,
+                None,
                 100,
                 Duration::from_secs(60),
                 Duration::from_secs(600),
@@ -4992,6 +5053,7 @@ mod tests {
                 &targets,
                 None,
                 fingerprint,
+                None,
                 100,
                 Duration::from_secs(60),
                 Duration::from_secs(600),
@@ -5037,6 +5099,7 @@ mod tests {
                 &targets,
                 None,
                 fingerprint,
+                None,
                 100,
                 Duration::from_secs(60),
                 Duration::from_secs(600),
@@ -5078,6 +5141,7 @@ mod tests {
                 &targets,
                 Some("stable-wake-key"),
                 fingerprint,
+                None,
                 100,
                 Duration::from_secs(60),
                 Duration::from_secs(600),
@@ -5107,6 +5171,7 @@ mod tests {
                 &targets,
                 Some("stable-wake-key"),
                 fingerprint,
+                None,
                 100,
                 Duration::from_secs(60),
                 Duration::from_secs(600),
@@ -5129,6 +5194,7 @@ mod tests {
                     &targets,
                     Some("stable-wake-key"),
                     "different-body",
+                    None,
                     100,
                     Duration::from_secs(60),
                     Duration::from_secs(600),
@@ -5168,6 +5234,7 @@ mod tests {
                 &targets,
                 None,
                 fingerprint,
+                None,
                 100,
                 Duration::from_secs(60),
                 Duration::from_secs(600),
@@ -5194,6 +5261,7 @@ mod tests {
                 &targets,
                 None,
                 fingerprint,
+                None,
                 100,
                 Duration::from_secs(60),
                 Duration::from_secs(600),
@@ -5218,4 +5286,105 @@ mod tests {
             let _ = tokio::fs::remove_file(candidate).await;
         }
     }
+
+    #[tokio::test]
+    async fn same_correlation_unconsumed_is_suppressed() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "swarm-mcp-corr-guard-{}.db",
+            Uuid::new_v4().simple()
+        ));
+        let store = Store::connect_path(&path, 2, Duration::from_secs(2)).await?;
+        let targets = vec!["developer".to_string()];
+
+        // First wake for correlation 'corr-1' stays pending (unconsumed).
+        store
+            .reserve_dispatch_guarded(
+                "dispatch_corr_1",
+                "manager",
+                "dispatch_to",
+                &targets,
+                None,
+                "fingerprint-a",
+                Some("corr-1"),
+                100,
+                Duration::from_secs(60),
+                Duration::from_secs(600),
+                Duration::from_secs(60),
+            )
+            .await?;
+
+        // Different content, same correlation: must NOT start a second run
+        // while the first dispatch is unconsumed (one corr = one run).
+        assert!(matches!(
+            store
+                .reserve_dispatch_guarded(
+                    "dispatch_corr_2",
+                    "manager",
+                    "dispatch_to",
+                    &targets,
+                    None,
+                    "fingerprint-b",
+                    Some("corr-1"),
+                    100,
+                    Duration::from_secs(60),
+                    Duration::from_secs(600),
+                    Duration::from_secs(60),
+                )
+                .await?,
+            Reservation::Pending { .. } | Reservation::Existing(_)
+        ));
+
+        // A different correlation is unaffected.
+        assert!(matches!(
+            store
+                .reserve_dispatch_guarded(
+                    "dispatch_corr_other",
+                    "manager",
+                    "dispatch_to",
+                    &targets,
+                    None,
+                    "fingerprint-c",
+                    Some("corr-2"),
+                    100,
+                    Duration::from_secs(60),
+                    Duration::from_secs(600),
+                    Duration::from_secs(60),
+                )
+                .await?,
+            Reservation::Reserved
+        ));
+
+        // Once the first dispatch is consumed, a new dispatch carrying the
+        // same correlation proceeds (sequential podborka wakes stay alive).
+        store
+            .finish_dispatch(
+                "dispatch_corr_1",
+                "accepted",
+                &json!({"ok": true, "run_id": "run_corr_1"}),
+                None,
+            )
+            .await?;
+        assert!(matches!(
+            store
+                .reserve_dispatch_guarded(
+                    "dispatch_corr_3",
+                    "manager",
+                    "dispatch_to",
+                    &targets,
+                    None,
+                    "fingerprint-d",
+                    Some("corr-1"),
+                    100,
+                    Duration::from_secs(60),
+                    Duration::from_secs(600),
+                    Duration::from_secs(60),
+                )
+                .await?,
+            Reservation::Reserved
+        ));
+
+        let _ = tokio::fs::remove_file(&path).await;
+        Ok(())
+    }
+
 }

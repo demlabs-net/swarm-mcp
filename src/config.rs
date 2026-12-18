@@ -160,6 +160,10 @@ pub struct Config {
     /// file attachments are saved; the path is passed to the agent in the
     /// dispatch message.
     pub shared_files_dir: PathBuf,
+    /// XP58 item 3: per-role scratch outputs. A role may read ONLY its own
+    /// subdirectory `<scratch_dir>/<role>` via `swarm://files`; other roles'
+    /// scratch is never exposed. Mounted read-only into the container.
+    pub scratch_dir: PathBuf,
     /// Instructions appended to the dispatch message when inbound file
     /// attachments are present. Tells the agent how to save the file into
     /// SLC context and link it to the active task.
@@ -768,6 +772,9 @@ impl Config {
             shared_files_dir: PathBuf::from(
                 optional(env, "SWARM_SHARED_FILES_DIR")
                     .unwrap_or_else(|| "/opt/data/inbound".to_string()),
+            ),
+            scratch_dir: PathBuf::from(
+                optional(env, "SWARM_SCRATCH_DIR").unwrap_or_else(|| "/data/scratch".to_string()),
             ),
             file_inbound_instructions: optional(env, "SWARM_FILE_INBOUND_INSTRUCTIONS")
                 .unwrap_or_default(),
