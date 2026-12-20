@@ -161,6 +161,12 @@ impl SlcClient {
         let arguments = json!({
             "document_id": document_id,
             "category": "documentation",
+            // rt SLC visibility is seat-scoped — private docs are only visible
+            // to their owner seat. Ledger/counter docs must be readable by all
+            // nine roles and by humans (audit, render_info_doc projections),
+            // so ownership is declared public; the single writer is still this
+            // process, enforced by the tool surface, not by seat visibility.
+            "seat_id": "",
             "content": content,
         });
         match self.call("add_document", arguments).await {
@@ -228,6 +234,8 @@ pub(crate) mod test_support {
         docs: Arc<Mutex<BTreeMap<String, String>>>,
         /// when set, `get_document` answers with `_pagination.has_more`
         paginate: bool,
+        /// full argument objects of every `add_document` call, in order
+        adds: Arc<Mutex<Vec<Value>>>,
     }
 
     impl ServerHandler for MockSlc {
@@ -273,6 +281,7 @@ pub(crate) mod test_support {
                     })),
                 },
                 "add_document" => {
+                    self.adds.lock().expect("mock adds").push(args.clone());
                     if docs.contains_key(&id) {
                         CallToolResult::structured_error(json!({
                             "error": format!("документ '{id}' уже существует")
@@ -330,6 +339,7 @@ pub(crate) mod test_support {
                 Ok::<_, std::io::Error>(MockSlc {
                     docs: docs.clone(),
                     paginate,
+                    adds: Arc::new(Mutex::new(Vec::new())),
                 })
             },
             LocalSessionManager::default().into(),
@@ -347,15 +357,23 @@ pub(crate) mod test_support {
     /// Same mock behind a middleware that records whether requests carried
     /// `X-Seat-ID` — the header slc-mcp's legacy_seat_id/embedded auth modes
     /// authenticate on; SlcClient must send it or every ledger call 401s.
+    /// Also hands back the recorded `add_document` argument objects.
     pub(crate) async fn spawn_mock_with_seat_capture(
         docs: Arc<Mutex<BTreeMap<String, String>>>,
-    ) -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<Mutex<Vec<Value>>>,
+    ) {
         use std::sync::atomic::{AtomicBool, Ordering};
+        let adds = Arc::new(Mutex::new(Vec::new()));
+        let adds_for_factory = adds.clone();
         let service = StreamableHttpService::new(
             move || {
                 Ok::<_, std::io::Error>(MockSlc {
                     docs: docs.clone(),
                     paginate: false,
+                    adds: adds_for_factory.clone(),
                 })
             },
             LocalSessionManager::default().into(),
@@ -383,7 +401,7 @@ pub(crate) mod test_support {
         tokio::spawn(async move {
             axum::serve(listener, router).await.expect("mock slc serves");
         });
-        (format!("http://{address}/mcp"), saw_seat)
+        (format!("http://{address}/mcp"), saw_seat, adds)
     }
 }
 
@@ -433,10 +451,30 @@ mod tests {
             "coverage_e1".to_string(),
             format!("# t\n\nintro\n\n{STATE_HEADING}\n\n```json\n{{}}\n```\n"),
         );
-        let (base, saw_seat) = spawn_mock_with_seat_capture(docs.clone()).await;
+        let (base, saw_seat, _adds) = spawn_mock_with_seat_capture(docs.clone()).await;
         let slc = client(&base);
         assert!(slc.document_content("coverage_e1").await.unwrap().is_some());
         assert!(saw_seat.load(Ordering::SeqCst), "SlcClient must send X-Seat-ID");
+    }
+
+    #[tokio::test]
+    async fn upsert_marks_documents_public_for_every_seat() {
+        // rt SLC keeps documents seat-scoped: a private doc is visible only to
+        // its owner seat. Ledger and counter docs must be readable by all nine
+        // rt roles and by humans, so creation declares public ownership.
+        let docs = Arc::new(Mutex::new(BTreeMap::new()));
+        let (base, _saw_seat, adds) = spawn_mock_with_seat_capture(docs.clone()).await;
+        let slc = client(&base);
+        slc.upsert_document("coverage_e9", "# t\n\nintro\n\n## state\n\n```json\n{}\n```\n")
+            .await
+            .expect("created");
+        let recorded = adds.lock().expect("adds lock");
+        assert_eq!(recorded.len(), 1, "exactly one add_document");
+        assert_eq!(
+            recorded[0]["seat_id"].as_str(),
+            Some(""),
+            "ledger docs must be created public (seat_id=\"\")"
+        );
     }
 
     #[tokio::test]
