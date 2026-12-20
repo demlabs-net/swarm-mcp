@@ -116,6 +116,12 @@ pub struct Config {
     pub slc_mcp_url: Option<Url>,
     /// Bearer credential for `slc_mcp_url`; never appears in tool payloads.
     pub slc_mcp_token: Option<Secret>,
+    /// Base URL of the rt sidecar ops daemon (`rt-ops-daemon`, plan M6.3).
+    /// When set together with `ops_daemon_token`, the `ops_*` tools are
+    /// exposed; the daemon is the only runtime writer of sidecar profiles.
+    pub ops_daemon_url: Option<Url>,
+    /// Bearer credential for `ops_daemon_url`; never appears in tool payloads.
+    pub ops_daemon_token: Option<Secret>,
     pub db_max_connections: u32,
     pub db_busy_timeout: Duration,
     /// Operator-only safety fence; no model-facing tool may override it.
@@ -728,6 +734,10 @@ impl Config {
                 .map(|value| parse_http_url("SWARM_SLC_MCP_URL", &value))
                 .transpose()?,
             slc_mcp_token: optional(env, "SWARM_SLC_MCP_TOKEN").map(Secret::new),
+            ops_daemon_url: optional(env, "SWARM_OPS_DAEMON_URL")
+                .map(|value| parse_http_url("SWARM_OPS_DAEMON_URL", &value))
+                .transpose()?,
+            ops_daemon_token: optional(env, "SWARM_OPS_DAEMON_TOKEN").map(Secret::new),
             operator_hold: bool_env(env, "SWARM_OPERATOR_HOLD", true)?,
             quarantine_on_start: bool_env(env, "SWARM_QUARANTINE_ON_START", false)?,
             delivery_generation: env("SWARM_DELIVERY_GENERATION")
@@ -855,6 +865,18 @@ impl Config {
             }
             _ => bail!(
                 "SWARM_SLC_MCP_URL and SWARM_SLC_MCP_TOKEN must be configured together"
+            ),
+        }
+        match (&config.ops_daemon_url, &config.ops_daemon_token) {
+            (None, None) => {}
+            (Some(_), Some(token)) => {
+                ensure!(
+                    token.expose().len() >= 16,
+                    "SWARM_OPS_DAEMON_TOKEN is too short"
+                );
+            }
+            _ => bail!(
+                "SWARM_OPS_DAEMON_URL and SWARM_OPS_DAEMON_TOKEN must be configured together"
             ),
         }
         ensure!(
@@ -1444,6 +1466,32 @@ mod tests {
         env.insert("SWARM_SLC_MCP_URL".into(), "ftp://agent-sales-0:3000/mcp".into());
         let error = load(&env).unwrap_err().to_string();
         assert!(error.contains("SWARM_SLC_MCP_URL must use HTTP(S)"), "{error}");
+    }
+
+    #[test]
+    fn from_env_requires_the_ops_daemon_pair_together() {
+        let mut env = valid_env();
+        assert!(load(&env).unwrap().ops_daemon_url.is_none());
+        assert!(load(&env).unwrap().ops_daemon_token.is_none());
+
+        env.insert("SWARM_OPS_DAEMON_URL".into(), "http://192.168.122.60:46000".into());
+        let error = load(&env).unwrap_err().to_string();
+        assert!(error.contains("must be configured together"), "{error}");
+
+        env.insert("SWARM_OPS_DAEMON_TOKEN".into(), "s".repeat(48));
+        assert_eq!(
+            load(&env).unwrap().ops_daemon_url,
+            Some(Url::parse("http://192.168.122.60:46000").unwrap())
+        );
+
+        env.insert("SWARM_OPS_DAEMON_TOKEN".into(), "short".into());
+        let error = load(&env).unwrap_err().to_string();
+        assert!(error.contains("SWARM_OPS_DAEMON_TOKEN is too short"), "{error}");
+
+        env.insert("SWARM_OPS_DAEMON_TOKEN".into(), "s".repeat(48));
+        env.insert("SWARM_OPS_DAEMON_URL".into(), "ftp://192.168.122.60:46000".into());
+        let error = load(&env).unwrap_err().to_string();
+        assert!(error.contains("SWARM_OPS_DAEMON_URL must use HTTP(S)"), "{error}");
     }
 
     #[test]

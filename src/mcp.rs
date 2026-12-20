@@ -24,7 +24,8 @@ use crate::{
         CoverageGapsArgs, CoverageSummaryArgs, FindNextArgs, LedgerError, ListCoverageArgs,
         RecordCoverageArgs, SeedCoverageFrontierArgs, UpdateCoverageArgs, WaiveCoverageCellArgs,
     },
-    roe::RoeCheckArgs,
+    ops::{ALLOWED_PROFILES, OpsCleanupArgs, OpsError, OpsStartArgs, OpsStatusArgs, OpsStopArgs},
+    roe::{self, RoeCheckArgs},
 };
 
 #[derive(Clone)]
@@ -418,6 +419,56 @@ impl RoleMcp {
                 ),
             ));
         }
+        if config.ops_daemon_url.is_some() {
+            // Sidecar lifecycle through rt-ops-daemon (plan M6.3). Agents never
+            // run docker themselves; the daemon is the only runtime writer of
+            // compose profiles and refuses anything outside its allowlist.
+            tools.push(tool(
+                "ops_start",
+                "Start a sidecar workload profile (c2-sliver | ad | reversing) for an engagement via rt-ops-daemon. Fail-closed: refused with ROE_CONFIG_MISSING when the engagement RoE document is absent or has no machine block — sidecars get network egress, so they only come up under an enforced RoE. Returns the daemon's compose answer (started containers or the docker error).",
+                object_schema(
+                    &json!({
+                        "engagement": engagement_prop(),
+                        "profile": {
+                            "type": "string",
+                            "enum": ["c2-sliver", "ad", "reversing"],
+                            "description": "Sidecar workload to start; must be justified by the engagement plan."
+                        }
+                    }),
+                    &["engagement", "profile"],
+                ),
+            ));
+            tools.push(tool(
+                "ops_stop",
+                "Stop a sidecar workload profile (leaves containers and their state volumes in place; use ops_cleanup at engagement end to remove them).",
+                object_schema(
+                    &json!({
+                        "engagement": engagement_prop(),
+                        "profile": {
+                            "type": "string",
+                            "enum": ["c2-sliver", "ad", "reversing"],
+                            "description": "Sidecar workload to stop."
+                        }
+                    }),
+                    &["engagement", "profile"],
+                ),
+            ));
+            tools.push(tool(
+                "ops_status",
+                "List running sidecar containers (label rt.sidecar) as reported by rt-ops-daemon. Read-only.",
+                object_schema(&json!({}), &[]),
+            ));
+            tools.push(tool(
+                "ops_cleanup",
+                "Engagement teardown: compose down --remove-orphans -v for ALL sidecar profiles (containers and their named state volumes gone). This is the cleanup-contract step — afterwards mark the sidecar artifacts removed in plan/cleanup.json of the engagement bundle and republish rt_plan_<slug>. Evidence files under the evidence mount are never touched by cleanup.",
+                object_schema(
+                    &json!({
+                        "engagement": engagement_prop()
+                    }),
+                    &["engagement"],
+                ),
+            ));
+        }
         tools.sort_by(|left, right| left.name.cmp(&right.name));
         tools
     }
@@ -456,6 +507,132 @@ impl RoleMcp {
             value,
             is_error: false,
         }
+    }
+
+    /// Shared argument gate for the `ops_*` tools: engagement slug shape and
+    /// the workload allowlist (mirrored from the daemon — a bad profile is
+    /// refused here, not round-tripped to docker).
+    fn ops_gate(engagement: &str, profile: Option<&str>) -> Option<ToolOutcome> {
+        if !crate::ledger::valid_engagement(engagement) {
+            return Some(ToolOutcome {
+                value: json!({
+                    "error": "INVALID_ENGAGEMENT",
+                    "detail": "engagement must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}",
+                }),
+                is_error: true,
+            });
+        }
+        if let Some(profile) = profile
+            && !ALLOWED_PROFILES.contains(&profile)
+        {
+            return Some(ToolOutcome {
+                value: json!({
+                    "error": "INVALID_PROFILE",
+                    "detail": format!("profile must be one of {ALLOWED_PROFILES:?}"),
+                }),
+                is_error: true,
+            });
+        }
+        None
+    }
+
+    /// Fail-closed `RoE` gate for sidecar STARTS only (plan M6.3): a sidecar
+    /// container gets egress into target networks, so it must never come up
+    /// when the engagement `RoE` document is missing, unreadable, or has no
+    /// machine block with scope. Stops/cleanup stay allowed without `RoE` —
+    /// teardown must always work.
+    fn roe_gate_for_sidecars(&self) -> Option<ToolOutcome> {
+        let missing = |detail: String| ToolOutcome {
+            value: json!({"error": "ROE_CONFIG_MISSING", "detail": detail}),
+            is_error: true,
+        };
+        let Some(path) = self.state.config.rt_roe_doc.as_ref() else {
+            return Some(missing(
+                "SWARM_RT_ROE_DOC is not configured — sidecars need an enforced RoE".into(),
+            ));
+        };
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                return Some(missing(format!("RoE doc {} unreadable: {error}", path.display())));
+            }
+        };
+        let block = roe::load_machine_block(&text);
+        let rules = roe::MachineEnforcement::from_value(block.as_ref());
+        if !rules.configured || rules.in_scope.is_empty() {
+            return Some(missing(format!(
+                "RoE doc {} has no usable machine_enforcement block (configured={}, in_scope={})",
+                path.display(),
+                rules.configured,
+                rules.in_scope.len()
+            )));
+        }
+        None
+    }
+
+    fn ops_outcome(result: Result<Value, OpsError>) -> ToolOutcome {
+        match result {
+            Ok(value) => ToolOutcome {
+                value,
+                is_error: false,
+            },
+            Err(error) => ToolOutcome {
+                value: json!({"error": error.code, "detail": error.detail}),
+                is_error: true,
+            },
+        }
+    }
+
+    async fn ops_start(&self, args: OpsStartArgs) -> ToolOutcome {
+        if let Some(outcome) = Self::ops_gate(&args.engagement, Some(&args.profile)) {
+            return outcome;
+        }
+        if let Some(outcome) = self.roe_gate_for_sidecars() {
+            return outcome;
+        }
+        let Some(client) = self.state.ops.as_ref() else {
+            return ToolOutcome {
+                value: json!({"error": "OPS_NOT_CONFIGURED", "detail": "ops daemon pair missing"}),
+                is_error: true,
+            };
+        };
+        RoleMcp::ops_outcome(client.start(&args.profile, &args.engagement).await)
+    }
+
+    async fn ops_stop(&self, args: OpsStopArgs) -> ToolOutcome {
+        if let Some(outcome) = Self::ops_gate(&args.engagement, Some(&args.profile)) {
+            return outcome;
+        }
+        let Some(client) = self.state.ops.as_ref() else {
+            return ToolOutcome {
+                value: json!({"error": "OPS_NOT_CONFIGURED", "detail": "ops daemon pair missing"}),
+                is_error: true,
+            };
+        };
+        RoleMcp::ops_outcome(client.stop(&args.profile, &args.engagement).await)
+    }
+
+    async fn ops_status(&self, _args: OpsStatusArgs) -> ToolOutcome {
+        let Some(client) = self.state.ops.as_ref() else {
+            return ToolOutcome {
+                value: json!({"error": "OPS_NOT_CONFIGURED", "detail": "ops daemon pair missing"}),
+                is_error: true,
+            };
+        };
+        RoleMcp::ops_outcome(client.status().await)
+    }
+
+    async fn ops_cleanup(&self, args: OpsCleanupArgs) -> ToolOutcome {
+        if let Some(outcome) = Self::ops_gate(&args.engagement, None) {
+            return outcome;
+        }
+        let Some(client) = self.state.ops.as_ref() else {
+            return ToolOutcome {
+                value: json!({"error": "OPS_NOT_CONFIGURED", "detail": "ops daemon pair missing"}),
+                is_error: true,
+            };
+        };
+        RoleMcp::ops_outcome(client.cleanup(Some(&args.engagement)).await)
     }
 
     /// Coverage/FIND handler shape (plan M5.1/M5.4): the ledger answers with a
@@ -774,6 +951,22 @@ impl ServerHandler for RoleMcp {
                 Ok(args) => RoleMcp::ledger_outcome(self.state.ledger.find_next(args).await),
                 Err(outcome) => outcome,
             },
+            "ops_start" => match parse_arguments::<OpsStartArgs>(request.arguments) {
+                Ok(args) => self.ops_start(args).await,
+                Err(outcome) => outcome,
+            },
+            "ops_stop" => match parse_arguments::<OpsStopArgs>(request.arguments) {
+                Ok(args) => self.ops_stop(args).await,
+                Err(outcome) => outcome,
+            },
+            "ops_status" => match parse_arguments::<OpsStatusArgs>(request.arguments) {
+                Ok(args) => self.ops_status(args).await,
+                Err(outcome) => outcome,
+            },
+            "ops_cleanup" => match parse_arguments::<OpsCleanupArgs>(request.arguments) {
+                Ok(args) => self.ops_cleanup(args).await,
+                Err(outcome) => outcome,
+            },
             _ => unreachable!("tool availability was checked above"),
         };
         Ok(tool_result(outcome).into())
@@ -1051,6 +1244,91 @@ mod tests {
         });
         assert_eq!(outcome.value["target"]["reason_code"], json!("NOT_IN_SCOPE"));
         assert_eq!(outcome.value["roe_doc"]["status"], json!("loaded"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ops_tools_are_gated_and_start_is_roe_fail_closed() -> anyhow::Result<()> {
+        const OPS_TOOLS: [&str; 4] = ["ops_start", "ops_stop", "ops_status", "ops_cleanup"];
+
+        // Default fixture: no ops daemon pair -> ops tools are not offered.
+        let (plain, plain_db) = role_mcp("manager").await?;
+        for name in OPS_TOOLS {
+            assert!(
+                !tool_names(&plain).contains(&name.to_string()),
+                "{name} offered without SWARM_OPS_DAEMON_URL"
+            );
+        }
+        testutil::remove_db_files(&plain_db).await;
+
+        // Daemon configured (dead port — proves the gates answer before HTTP),
+        // RoE path set but file missing.
+        let db = testutil::temp_db_path("ops");
+        let doc = db.with_extension("md");
+        let mut config = testutil::fixture_config(&db);
+        config.rt_roe_doc = Some(doc.clone());
+        config.ops_daemon_url = Some(url::Url::parse("http://127.0.0.1:1")?);
+        config.ops_daemon_token = Some(crate::config::Secret::new("o".repeat(32)));
+        let config = Arc::new(config);
+        let store = crate::store::Store::connect(&config).await?;
+        let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
+        let state = Arc::new(AppState::assemble(config, store, dispatcher));
+        let mcp = RoleMcp::new(state, "manager".to_string());
+        let names = tool_names(&mcp);
+        for name in OPS_TOOLS {
+            assert!(names.contains(&name.to_string()), "{name} missing with ops config");
+        }
+
+        // No RoE document on disk: start refused with ROE_CONFIG_MISSING.
+        let outcome = mcp
+            .ops_start(OpsStartArgs {
+                engagement: "gitlab-demo".into(),
+                profile: "ad".into(),
+            })
+            .await;
+        assert!(outcome.is_error);
+        assert_eq!(outcome.value["error"], json!("ROE_CONFIG_MISSING"));
+
+        std::fs::write(
+            &doc,
+            "```json\n{\"machine_enforcement\": {\"in_scope\": [\"target.example\"]}}\n```\n",
+        )?;
+
+        // Argument gates fire even with a valid RoE.
+        let outcome = mcp
+            .ops_start(OpsStartArgs {
+                engagement: "bad slug!".into(),
+                profile: "ad".into(),
+            })
+            .await;
+        assert_eq!(outcome.value["error"], json!("INVALID_ENGAGEMENT"));
+        let outcome = mcp
+            .ops_start(OpsStartArgs {
+                engagement: "gitlab-demo".into(),
+                profile: "metasploit".into(),
+            })
+            .await;
+        assert_eq!(outcome.value["error"], json!("INVALID_PROFILE"));
+
+        // RoE configured: the daemon is reached; dead port -> OPS_UNREACHABLE.
+        let outcome = mcp
+            .ops_start(OpsStartArgs {
+                engagement: "gitlab-demo".into(),
+                profile: "ad".into(),
+            })
+            .await;
+        assert!(outcome.is_error);
+        assert_eq!(outcome.value["error"], json!("OPS_UNREACHABLE"));
+
+        // Teardown/status do NOT require RoE — cleanup must always work.
+        let outcome = mcp.ops_status(OpsStatusArgs {}).await;
+        assert_eq!(outcome.value["error"], json!("OPS_UNREACHABLE"));
+        let outcome = mcp
+            .ops_cleanup(OpsCleanupArgs {
+                engagement: "gitlab-demo".into(),
+            })
+            .await;
+        assert_eq!(outcome.value["error"], json!("OPS_UNREACHABLE"));
         Ok(())
     }
 

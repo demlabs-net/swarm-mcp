@@ -3,6 +3,7 @@ pub mod dispatch;
 pub mod http;
 pub mod ledger;
 pub mod mcp;
+pub mod ops;
 pub mod probe;
 pub mod roe;
 pub mod slc;
@@ -27,16 +28,26 @@ pub struct AppState {
     pub store: Store,
     pub dispatcher: Dispatcher,
     pub ledger: LedgerState,
+    /// Sidecar ops daemon client (plan M6.3); present only when the
+    /// `SWARM_OPS_DAEMON_URL`/`SWARM_OPS_DAEMON_TOKEN` pair is configured.
+    pub ops: Option<ops::OpsClient>,
 }
 
 impl AppState {
     /// Build the full state from its parts. The ledger holder pairs
     /// `slc_mcp_url`/`slc_mcp_token` (config validation guarantees they
-    /// arrive together) into the outbound SLC client.
+    /// arrive together) into the outbound SLC client; the same pairing rule
+    /// builds the ops daemon client.
     pub fn assemble(config: Arc<Config>, store: Store, dispatcher: Dispatcher) -> Self {
         let slc = match (&config.slc_mcp_url, &config.slc_mcp_token) {
             (Some(url), Some(token)) => {
                 Some(slc::SlcClient::new(url.clone(), token.expose().to_string()))
+            }
+            _ => None,
+        };
+        let ops = match (&config.ops_daemon_url, &config.ops_daemon_token) {
+            (Some(url), Some(token)) => {
+                Some(ops::OpsClient::new(url.clone(), token.expose().to_string()))
             }
             _ => None,
         };
@@ -45,6 +56,7 @@ impl AppState {
             store,
             dispatcher,
             ledger: LedgerState::new(slc),
+            ops,
         }
     }
 

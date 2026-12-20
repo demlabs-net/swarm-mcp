@@ -98,6 +98,8 @@ pub(crate) fn fixture_config(state_db_path: &Path) -> Config {
         rt_roe_doc: None,
         slc_mcp_url: None,
         slc_mcp_token: None,
+        ops_daemon_url: None,
+        ops_daemon_token: None,
         db_max_connections: 4,
         db_busy_timeout: Duration::from_secs(2),
         operator_hold: false,
