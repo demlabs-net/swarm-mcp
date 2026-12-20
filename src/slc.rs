@@ -42,11 +42,22 @@ impl std::fmt::Debug for SlcClient {
 
 impl SlcClient {
     pub fn new(url: Url, token: String) -> Self {
+        // slc-mcp identifies the principal by the `X-Seat-ID` header in
+        // `legacy_seat_id`/`embedded` auth modes (the rt deployment runs
+        // legacy_seat_id, where the seat name doubles as the secret — the
+        // same convention the bench runner uses). The bearer goes only in
+        // `bearer_plus_seat`. One value in both headers keeps the client
+        // working in every mode (seat-token maps may bind <seat> -> <seat>).
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&token) {
+            headers.insert("X-Seat-ID", value);
+        }
         Self {
             url,
             token,
             http: reqwest::Client::builder()
                 .timeout(CALL_TIMEOUT)
+                .default_headers(headers)
                 .build()
                 .expect("static reqwest builder"),
         }
@@ -332,11 +343,53 @@ pub(crate) mod test_support {
         });
         format!("http://{address}/mcp")
     }
+
+    /// Same mock behind a middleware that records whether requests carried
+    /// `X-Seat-ID` — the header slc-mcp's legacy_seat_id/embedded auth modes
+    /// authenticate on; SlcClient must send it or every ledger call 401s.
+    pub(crate) async fn spawn_mock_with_seat_capture(
+        docs: Arc<Mutex<BTreeMap<String, String>>>,
+    ) -> (String, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let service = StreamableHttpService::new(
+            move || {
+                Ok::<_, std::io::Error>(MockSlc {
+                    docs: docs.clone(),
+                    paginate: false,
+                })
+            },
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default(),
+        );
+        let saw_seat = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_seat);
+        let router = axum::Router::new()
+            .nest_service("/mcp", service)
+            .route_layer(axum::middleware::from_fn(
+                move |headers: axum::http::HeaderMap,
+                      req: axum::extract::Request,
+                      next: axum::middleware::Next| {
+                    let flag = Arc::clone(&flag);
+                    async move {
+                        if headers.contains_key("X-Seat-ID") {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        next.run(req).await
+                    }
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("mock slc serves");
+        });
+        (format!("http://{address}/mcp"), saw_seat)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::spawn_mock;
+    use super::test_support::{spawn_mock, spawn_mock_with_seat_capture};
     use super::*;
     use crate::ledger::{STATE_HEADING, render_coverage_doc};
     use std::{
@@ -371,8 +424,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_document_reads_as_none_and_transport_errors_surface() {
+    async fn client_carries_seat_header_for_legacy_slc() {
+        // rt SLC runs SLC_MCP_AUTH=legacy_seat_id: identity is the X-Seat-ID
+        // header; without it every ledger call would 401 at the server.
+        use std::sync::atomic::Ordering;
         let docs = Arc::new(Mutex::new(BTreeMap::new()));
+        docs.lock().unwrap().insert(
+            "coverage_e1".to_string(),
+            format!("# t\n\nintro\n\n{STATE_HEADING}\n\n```json\n{{}}\n```\n"),
+        );
+        let (base, saw_seat) = spawn_mock_with_seat_capture(docs.clone()).await;
+        let slc = client(&base);
+        assert!(slc.document_content("coverage_e1").await.unwrap().is_some());
+        assert!(saw_seat.load(Ordering::SeqCst), "SlcClient must send X-Seat-ID");
+    }
+
+    #[tokio::test]
+    async fn missing_document_reads_as_none_and_transport_errors_surface() {        let docs = Arc::new(Mutex::new(BTreeMap::new()));
         let base = spawn_mock(docs, false).await;
         let slc = client(&base);
         assert_eq!(slc.document_content("coverage_none").await.expect("read"), None);
