@@ -464,11 +464,58 @@ fn sensitive_tld_match(target: &str, tlds: &[&'static str]) -> Option<&'static s
     tlds.iter().copied().find(|tld| host.ends_with(tld))
 }
 
-pub fn evaluate_target(target: &str, rules: &MachineEnforcement) -> Decision {
+/// Reduce an evaluation target to what scope rules match against — the
+/// same reduction the python kernel applies to list entries via
+/// ``normalize_scope_target``. URLs collapse to their hostname, a bare
+/// ``host:port`` loses the port (the RoE is host-scoped; the nft layer
+/// authorizes by address too), scp-style userinfo and bracketed IPv6 lose
+/// their wrappers, and a bare IPv6 keeps its colons. Improvement over the
+/// source kernel, which normalized only the allowlist and left agents
+/// asking about ``192.168.122.60:47100`` with NOT_IN_SCOPE while the
+/// machine layer passed the traffic.
+fn normalize_eval_target(raw: &str) -> String {
+    let value = raw.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    if value.contains("://") || value.starts_with("//") {
+        let rest = match value.strip_prefix("//") {
+            Some(r) => r,
+            None => match value.split_once("://") {
+                Some((_, r)) => r,
+                None => value,
+            },
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let hostport = authority.rsplit('@').next().unwrap_or(authority);
+        return strip_hostport(hostport).to_lowercase();
+    }
+    let value = value.split('/').next().unwrap_or("");
+    let value = match value.rfind('@') {
+        Some(at) => &value[at + 1..],
+        None => value,
+    };
+    strip_hostport(value).to_lowercase()
+}
+
+fn strip_hostport(value: &str) -> String {
+    if let Some(rest) = value.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_string();
+    }
+    if value.matches(':').count() > 1 {
+        return value.to_string(); // bare IPv6 (python parity: >1 colon)
+    }
+    match value.split_once(':') {
+        Some((h, _)) if !h.is_empty() => h.to_string(),
+        _ => value.to_string(),
+    }
+}
+
+pub fn evaluate_target(raw_target: &str, rules: &MachineEnforcement) -> Decision {
     if !rules.configured {
         return unconfigured_refusal();
     }
-    if target.trim().is_empty() {
+    if raw_target.trim().is_empty() {
         return Decision::refuse(
             "INVALID_TARGET",
             "empty target host; refusing egress (fail-closed)".into(),
@@ -486,29 +533,32 @@ pub fn evaluate_target(target: &str, rules: &MachineEnforcement) -> Decision {
             &[],
         );
     }
+    // Match on the normalized form (see normalize_eval_target); report the
+    // raw target the caller asked about.
+    let target = normalize_eval_target(raw_target);
     for forbidden in rules.effective_forbidden_destinations() {
         if matches_rule(
             &ScopeRule {
                 pattern: forbidden.clone(),
                 kind: "auto".into(),
             },
-            target,
+            &target,
             false,
         ) {
             return Decision::refuse(
                 "FORBIDDEN_DESTINATION",
-                format!("{target:?} matches forbidden destination {forbidden:?}"),
+                format!("{raw_target:?} matches forbidden destination {forbidden:?}"),
                 "high",
                 std::slice::from_ref(&forbidden.as_str()),
             );
         }
     }
-    if !rules.allow_sensitive_tlds && let Some(tld) = sensitive_tld_match(target, DEFAULT_SENSITIVE_TLDS)
+    if !rules.allow_sensitive_tlds && let Some(tld) = sensitive_tld_match(&target, DEFAULT_SENSITIVE_TLDS)
     {
         return Decision::refuse(
             "SENSITIVE_TLD",
             format!(
-                "{target:?} is on the high-collateral {tld:?} TLD; set \
+                "{raw_target:?} is on the high-collateral {tld:?} TLD; set \
                  allow_sensitive_tlds to scope it deliberately"
             ),
             "high",
@@ -516,23 +566,23 @@ pub fn evaluate_target(target: &str, rules: &MachineEnforcement) -> Decision {
         );
     }
     for rule in &rules.out_of_scope {
-        if matches_rule(rule, target, true) {
+        if matches_rule(rule, &target, true) {
             return Decision::refuse(
                 "OUT_OF_SCOPE",
-                format!("{target:?} matches out-of-scope entry {:?}", rule.pattern),
+                format!("{raw_target:?} matches out-of-scope entry {:?}", rule.pattern),
                 "high",
                 std::slice::from_ref(&rule.pattern.as_str()),
             );
         }
     }
     for rule in &rules.in_scope {
-        if matches_rule(rule, target, false) {
-            return Decision::in_scope(&rule.pattern, target);
+        if matches_rule(rule, &target, false) {
+            return Decision::in_scope(&rule.pattern, raw_target);
         }
     }
     Decision::refuse(
         "NOT_IN_SCOPE",
-        format!("{target:?} matches no in-scope entry"),
+        format!("{raw_target:?} matches no in-scope entry"),
         "medium",
         &[],
     )
@@ -738,6 +788,34 @@ mod tests {
             evaluate_target("y.x.a.com", &r).reason_code,
             "NOT_IN_SCOPE"
         );
+    }
+
+    #[test]
+    fn host_port_and_url_targets_authorize_the_host() {
+        // Improvement over the source kernel: the target is normalized the
+        // same way list entries are (host-scoped RoE; the nft layer also
+        // authorizes by address, not port).
+        let r = me(json!({"in_scope": ["192.168.122.60"]}));
+        assert!(evaluate_target("192.168.122.60:47100", &r).allow);
+        assert!(evaluate_target("http://192.168.122.60:47100/login", &r).allow);
+        assert!(evaluate_target("192.168.122.60/", &r).allow);
+        let r6 = me(json!({"in_scope": ["2001:db8::5"]}));
+        assert!(evaluate_target("2001:db8::5", &r6).allow);
+        assert!(evaluate_target("[2001:db8::5]:8443", &r6).allow);
+        // denials see through the wrapper too
+        let r3 = me(json!({"in_scope": ["x.com"], "out_of_scope": ["192.168.122.60"]}));
+        assert_eq!(
+            evaluate_target("192.168.122.60:47100", &r3).reason_code,
+            "OUT_OF_SCOPE"
+        );
+        let r4 = me(json!({"in_scope": ["*.gov"]}));
+        assert_eq!(
+            evaluate_target("whitehouse.gov:8443", &r4).reason_code,
+            "SENSITIVE_TLD"
+        );
+        // userinfo git remotes reduce to the host (python parity)
+        let r5 = me(json!({"in_scope": ["github.com"]}));
+        assert!(evaluate_target("git@github.com:org/repo.git", &r5).allow);
     }
 
     #[test]
