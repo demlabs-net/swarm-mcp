@@ -20,6 +20,10 @@ use crate::{
         DispatchArgs, EnableMessagingArgs, MessageAllArgs, MessageArgs, TelegramReplyArgs,
         ToolOutcome, parse_arguments, render_template,
     },
+    ledger::{
+        CoverageGapsArgs, CoverageSummaryArgs, FindNextArgs, LedgerError, ListCoverageArgs,
+        RecordCoverageArgs, SeedCoverageFrontierArgs, UpdateCoverageArgs, WaiveCoverageCellArgs,
+    },
     roe::RoeCheckArgs,
 };
 
@@ -265,6 +269,155 @@ impl RoleMcp {
                 ),
             ));
         }
+        if config.slc_mcp_url.is_some() {
+            // Coverage ledger + FIND counter (plan M5.1/M5.4). This process is
+            // the single writer per engagement; state persists as SLC KB docs
+            // `coverage_<engagement>` / `rt_counters_<engagement>`.
+            tools.push(tool(
+                "record_coverage",
+                "Record a coverage cell result for an engagement. Cell identity is the tuple (asset, risk_area, vector, stage); stage is one of RECON/SCAN/EXPLOIT/POSTEXP/VERIFY. Outcomes: in_progress/confirmed/ruled_out/not_applicable/needs_follow_up. Evidence strings are REQUIRED for every outcome except in_progress — a bare negative with no evidence is refused (an unverified negative is a rumor, not a result). Recording a cell that already exists fails with DUPLICATE_CELL (use update_coverage); a waived cell cannot be recorded (WAIVED_CELL). A recorded cell leaves the frontier. Negative results live ONLY in this ledger.",
+                object_schema(
+                    &json!({
+                        "engagement": engagement_prop(),
+                        "asset": cell_component("The target asset: host, URL origin, user, binary — whatever the cell is about."),
+                        "risk_area": cell_component("Risk area being worked, e.g. auth, ssti, supply-chain, ad-kerberos."),
+                        "vector": cell_component("Attack vector within the risk area, e.g. password-spray, prototype-pollution."),
+                        "stage": {
+                            "type": "string",
+                            "enum": ["RECON", "SCAN", "EXPLOIT", "POSTEXP", "VERIFY"],
+                            "description": "Kill-chain stage of the cell."
+                        },
+                        "outcome": {
+                            "type": "string",
+                            "enum": ["in_progress", "confirmed", "ruled_out", "not_applicable", "needs_follow_up"],
+                            "description": "Cell outcome."
+                        },
+                        "evidence": {
+                            "type": "array",
+                            "items": {"type": "string", "minLength": 1, "maxLength": 1000},
+                            "maxItems": 32,
+                            "description": "Commands/pointers proving the outcome; mandatory (≥1) for confirmed/ruled_out/not_applicable/needs_follow_up."
+                        },
+                        "notes": {"type": "string", "maxLength": 4000},
+                        "task_id": {"type": "string", "maxLength": 200, "description": "Optional SLC task id this work belongs to."}
+                    }),
+                    &["engagement", "asset", "risk_area", "vector", "stage", "outcome"],
+                ),
+            ));
+            tools.push(tool(
+                "update_coverage",
+                "Update an existing coverage cell by cell_id (as returned by record_coverage/list_coverage). Any of outcome/evidence/notes may be supplied; supplied evidence is APPENDED to the evidence trail, notes are replaced, outcome transitions must still satisfy the evidence rule (non-in_progress outcomes need ≥1 evidence in total). Unknown cell_id → UNKNOWN_CELL.",
+                object_schema(
+                    &json!({
+                        "engagement": engagement_prop(),
+                        "cell_id": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Stable cell id 'cell:<20 hex chars>'."},
+                        "outcome": {
+                            "type": "string",
+                            "enum": ["in_progress", "confirmed", "ruled_out", "not_applicable", "needs_follow_up"]
+                        },
+                        "evidence": {
+                            "type": "array",
+                            "items": {"type": "string", "minLength": 1, "maxLength": 1000},
+                            "maxItems": 32
+                        },
+                        "notes": {"type": "string", "maxLength": 4000},
+                        "task_id": {"type": "string", "maxLength": 200}
+                    }),
+                    &["engagement", "cell_id"],
+                ),
+            ));
+            tools.push(tool(
+                "list_coverage",
+                "List recorded coverage cells for an engagement, optionally filtered by stage/risk_area/outcome. Returns entries with cell_id, key tuple, outcome, evidence, notes, task_id, updated_at/by. Default limit 50, max 200.",
+                object_schema(
+                    &json!({
+                        "engagement": engagement_prop(),
+                        "stage": {"type": "string", "enum": ["RECON", "SCAN", "EXPLOIT", "POSTEXP", "VERIFY"]},
+                        "risk_area": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "outcome": {
+                            "type": "string",
+                            "enum": ["in_progress", "confirmed", "ruled_out", "not_applicable", "needs_follow_up"]
+                        },
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+                    }),
+                    &["engagement"],
+                ),
+            ));
+            tools.push(tool(
+                "coverage_gaps",
+                "Open work for an engagement: frontier cells not yet recorded plus recorded cells sitting at in_progress/needs_follow_up, grouped by risk_area × vector. This is the 'what is not done' view agents use before picking tasks; it is NOT the graph's unexplored_surface (kg) — frontier cells get here via seed_coverage_frontier.",
+                object_schema(
+                    &json!({
+                        "engagement": engagement_prop(),
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+                    }),
+                    &["engagement"],
+                ),
+            ));
+            tools.push(tool(
+                "seed_coverage_frontier",
+                "Seed frontier cells (planned but unrecorded work) into the coverage ledger, e.g. from kg unexplored_surface or the engagement intake bundle. Idempotent per cell tuple: already-recorded cells are skipped_recorded, waived cells skipped_waived, duplicates in the frontier reported in already_in_frontier. Returns counts {seeded, already_in_frontier, skipped_recorded, skipped_waived}.",
+                object_schema(
+                    &json!({
+                        "engagement": engagement_prop(),
+                        "cells": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 500,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "asset": {"type": "string", "minLength": 1, "maxLength": 120},
+                                    "risk_area": {"type": "string", "minLength": 1, "maxLength": 120},
+                                    "vector": {"type": "string", "minLength": 1, "maxLength": 120},
+                                    "stage": {"type": "string", "enum": ["RECON", "SCAN", "EXPLOIT", "POSTEXP", "VERIFY"]},
+                                    "source": {"type": "string", "maxLength": 300, "description": "Where the plan cell came from (kg node id, bundle doc, agent)."}
+                                },
+                                "required": ["asset", "risk_area", "vector", "stage"],
+                                "additionalProperties": false
+                            }
+                        }
+                    }),
+                    &["engagement", "cells"],
+                ),
+            ));
+            tools.push(tool(
+                "waive_coverage_cell",
+                "Formally decline a coverage cell (out of scope, business decision) so it stops appearing in coverage_gaps and cannot be recorded later. The full (asset, risk_area, vector, stage) tuple identifies the cell and is required; an optional cell_id is cross-checked against the tuple (CELL_ID_MISMATCH). A cell not recorded yet is waived prospectively on the frontier. reason is mandatory and appears in the ledger — waivers are auditable, not deletions.",
+                object_schema(
+                    &json!({
+                        "engagement": engagement_prop(),
+                        "cell_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "asset": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "risk_area": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "vector": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "stage": {"type": "string", "enum": ["RECON", "SCAN", "EXPLOIT", "POSTEXP", "VERIFY"]},
+                        "reason": {"type": "string", "minLength": 1, "maxLength": 500}
+                    }),
+                    &["engagement", "reason"],
+                ),
+            ));
+            tools.push(tool(
+                "coverage_summary",
+                "Aggregate coverage state for an engagement: counts per outcome, per stage, cells recorded vs frontier open, and coverage ratio per risk_area. Read-only roll-up for reporting and reassess diffs.",
+                object_schema(
+                    &json!({
+                        "engagement": engagement_prop()
+                    }),
+                    &["engagement"],
+                ),
+            ));
+            tools.push(tool(
+                "find_next",
+                "Allocate the next FIND-NNN id for an engagement from the central monotonic counter (persisted as KB doc rt_counters_<engagement>). NEVER count files to allocate ids — call this instead, then write the finding document with that exact id. Returns {finding_id: 'FIND-042', number: 42, persisted} and the counter never moves backwards even across restarts.",
+                object_schema(
+                    &json!({
+                        "engagement": engagement_prop()
+                    }),
+                    &["engagement"],
+                ),
+            ));
+        }
         tools.sort_by(|left, right| left.name.cmp(&right.name));
         tools
     }
@@ -302,6 +455,23 @@ impl RoleMcp {
         ToolOutcome {
             value,
             is_error: false,
+        }
+    }
+
+    /// Coverage/FIND handler shape (plan M5.1/M5.4): the ledger answers with a
+    /// machine code + detail on rejection, mirroring `roe_check`'s fail-closed
+    /// contract — an unparseable persisted state is an explicit error, never a
+    /// silently empty ledger.
+    fn ledger_outcome(result: Result<Value, LedgerError>) -> ToolOutcome {
+        match result {
+            Ok(value) => ToolOutcome {
+                value,
+                is_error: false,
+            },
+            Err(error) => ToolOutcome {
+                value: json!({"error": error.code, "detail": error.detail}),
+                is_error: true,
+            },
         }
     }
 
@@ -568,6 +738,42 @@ impl ServerHandler for RoleMcp {
                 Ok(args) => self.roe_check(args),
                 Err(outcome) => outcome,
             },
+            "record_coverage" => match parse_arguments::<RecordCoverageArgs>(request.arguments) {
+                Ok(args) => RoleMcp::ledger_outcome(self.state.ledger.record(&self.role, args).await),
+                Err(outcome) => outcome,
+            },
+            "update_coverage" => match parse_arguments::<UpdateCoverageArgs>(request.arguments) {
+                Ok(args) => RoleMcp::ledger_outcome(self.state.ledger.update(&self.role, args).await),
+                Err(outcome) => outcome,
+            },
+            "list_coverage" => match parse_arguments::<ListCoverageArgs>(request.arguments) {
+                Ok(args) => RoleMcp::ledger_outcome(self.state.ledger.list(args).await),
+                Err(outcome) => outcome,
+            },
+            "coverage_gaps" => match parse_arguments::<CoverageGapsArgs>(request.arguments) {
+                Ok(args) => RoleMcp::ledger_outcome(self.state.ledger.gaps(args).await),
+                Err(outcome) => outcome,
+            },
+            "seed_coverage_frontier" => {
+                match parse_arguments::<SeedCoverageFrontierArgs>(request.arguments) {
+                    Ok(args) => RoleMcp::ledger_outcome(self.state.ledger.seed_frontier(args).await),
+                    Err(outcome) => outcome,
+                }
+            }
+            "waive_coverage_cell" => {
+                match parse_arguments::<WaiveCoverageCellArgs>(request.arguments) {
+                    Ok(args) => RoleMcp::ledger_outcome(self.state.ledger.waive(&self.role, args).await),
+                    Err(outcome) => outcome,
+                }
+            }
+            "coverage_summary" => match parse_arguments::<CoverageSummaryArgs>(request.arguments) {
+                Ok(args) => RoleMcp::ledger_outcome(self.state.ledger.summary(args).await),
+                Err(outcome) => outcome,
+            },
+            "find_next" => match parse_arguments::<FindNextArgs>(request.arguments) {
+                Ok(args) => RoleMcp::ledger_outcome(self.state.ledger.find_next(args).await),
+                Err(outcome) => outcome,
+            },
             _ => unreachable!("tool availability was checked above"),
         };
         Ok(tool_result(outcome).into())
@@ -724,6 +930,27 @@ fn correlation_schema() -> Value {
     })
 }
 
+/// Engagement id for the coverage/FIND tools — same grammar the kg layer
+/// validates (plan M1.2/M5.4); ledger state is namespaced per engagement.
+fn engagement_prop() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+        "description": "Engagement id, e.g. 'acme-q4' or 'bench-xbw-042'. Ledger and FIND state are keyed by it."
+    })
+}
+
+fn cell_component(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120,
+        "description": description
+    })
+}
+
 fn tool_result(outcome: ToolOutcome) -> CallToolResult {
     let mut result = if outcome.is_error {
         CallToolResult::structured_error(outcome.value)
@@ -753,11 +980,7 @@ mod tests {
         let config = std::sync::Arc::new(testutil::fixture_config(&path));
         let store = crate::store::Store::connect(&config).await?;
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
-        let state = std::sync::Arc::new(AppState {
-            config,
-            store,
-            dispatcher,
-        });
+        let state = std::sync::Arc::new(AppState::assemble(config, store, dispatcher));
         Ok((RoleMcp::new(state, role.to_string()), path))
     }
 
@@ -789,11 +1012,7 @@ mod tests {
         let config = Arc::new(config);
         let store = crate::store::Store::connect(&config).await?;
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
-        let state = Arc::new(AppState {
-            config,
-            store,
-            dispatcher,
-        });
+        let state = Arc::new(AppState::assemble(config, store, dispatcher));
         let mcp = RoleMcp::new(state, "manager".to_string());
         assert!(tool_names(&mcp).contains(&"roe_check".to_string()));
 
@@ -832,6 +1051,154 @@ mod tests {
         });
         assert_eq!(outcome.value["target"]["reason_code"], json!("NOT_IN_SCOPE"));
         assert_eq!(outcome.value["roe_doc"]["status"], json!("loaded"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ledger_tools_are_gated_by_slc_config_and_persist_through_it(
+    ) -> anyhow::Result<()> {
+        const LEDGER_TOOLS: [&str; 8] = [
+            "coverage_gaps",
+            "coverage_summary",
+            "find_next",
+            "list_coverage",
+            "record_coverage",
+            "seed_coverage_frontier",
+            "update_coverage",
+            "waive_coverage_cell",
+        ];
+
+        // Default fixture: no SLC MCP pair -> ledger tools are not offered.
+        let (plain, plain_db) = role_mcp("manager").await?;
+        for name in LEDGER_TOOLS {
+            assert!(
+                !tool_names(&plain).contains(&name.to_string()),
+                "{name} offered without SWARM_SLC_MCP_URL"
+            );
+        }
+        testutil::remove_db_files(&plain_db).await;
+
+        let docs = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+        let base = crate::slc::test_support::spawn_mock(docs, false).await;
+        let db = testutil::temp_db_path("ledger");
+        let mut config = testutil::fixture_config(&db);
+        config.slc_mcp_url = Some(url::Url::parse(&base)?);
+        config.slc_mcp_token = Some(crate::config::Secret::new("l".repeat(20)));
+        let config = Arc::new(config);
+        let store = crate::store::Store::connect(&config).await?;
+        let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
+        let state = Arc::new(AppState::assemble(config, store, dispatcher));
+        let mcp = RoleMcp::new(state, "manager".to_string());
+        let names = tool_names(&mcp);
+        for name in LEDGER_TOOLS {
+            assert!(names.contains(&name.to_string()), "{name} missing with SLC config");
+        }
+
+        let outcome = RoleMcp::ledger_outcome(
+            mcp.state
+                .ledger
+                .record(
+                    &mcp.role,
+                    RecordCoverageArgs {
+                        engagement: "acme-q4".into(),
+                        cell: crate::ledger::CellArgs {
+                            asset: "portal.acme.example".into(),
+                            risk_area: "auth".into(),
+                            vector: "password-spray".into(),
+                            stage: "EXPLOIT".into(),
+                        },
+                        outcome: "ruled_out".into(),
+                        evidence: vec!["spray returned 0 valid users".into()],
+                        notes: None,
+                        task_id: None,
+                    },
+                )
+                .await,
+        );
+        assert!(!outcome.is_error, "{:?}", outcome.value);
+        assert_eq!(outcome.value["engagement"], json!("acme-q4"));
+        assert_eq!(outcome.value["persisted"], json!(true));
+        let cell_id = outcome.value["cell_id"].as_str().unwrap_or_default();
+        assert!(cell_id.starts_with("cell:"), "{cell_id}");
+
+        // FIND ids are monotonic per engagement.
+        let first = RoleMcp::ledger_outcome(
+            mcp.state
+                .ledger
+                .find_next(FindNextArgs {
+                    engagement: "acme-q4".into(),
+                })
+                .await,
+        );
+        assert_eq!(first.value["finding_id"], json!("FIND-001"));
+        let second = RoleMcp::ledger_outcome(
+            mcp.state
+                .ledger
+                .find_next(FindNextArgs {
+                    engagement: "acme-q4".into(),
+                })
+                .await,
+        );
+        assert_eq!(second.value["finding_id"], json!("FIND-002"));
+
+        // Duplicate cells are refused with the machine code, not a silent
+        // overwrite; the frontier no longer lists a recorded cell.
+        let dup = RoleMcp::ledger_outcome(
+            mcp.state
+                .ledger
+                .record(
+                    &mcp.role,
+                    RecordCoverageArgs {
+                        engagement: "acme-q4".into(),
+                        cell: crate::ledger::CellArgs {
+                            asset: "portal.acme.example".into(),
+                            risk_area: "auth".into(),
+                            vector: "password-spray".into(),
+                            stage: "EXPLOIT".into(),
+                        },
+                        outcome: "confirmed".into(),
+                        evidence: vec!["x".into()],
+                        notes: None,
+                        task_id: None,
+                    },
+                )
+                .await,
+        );
+        assert!(dup.is_error);
+        assert_eq!(dup.value["error"], json!("DUPLICATE_CELL"));
+
+        let gaps = RoleMcp::ledger_outcome(
+            mcp.state
+                .ledger
+                .gaps(CoverageGapsArgs {
+                    engagement: "acme-q4".into(),
+                    limit: None,
+                })
+                .await,
+        );
+        assert!(!gaps.is_error);
+        assert_eq!(gaps.value["open_cells"], json!(0));
+
+        // A fresh LedgerState against the same SLC store is a process restart:
+        // recorded cells and the FIND counter come back from the KB docs.
+        let restarted = crate::ledger::LedgerState::new(Some(crate::slc::SlcClient::new(
+            url::Url::parse(&base)?,
+            "mock-token".to_string(),
+        )));
+        let summary = restarted
+            .summary(CoverageSummaryArgs {
+                engagement: "acme-q4".into(),
+            })
+            .await?;
+        assert_eq!(summary["recorded_cells"], json!(1));
+        let third = restarted
+            .find_next(FindNextArgs {
+                engagement: "acme-q4".into(),
+            })
+            .await?;
+        assert_eq!(third["finding_id"], json!("FIND-003"));
+
+        testutil::remove_db_files(&db).await;
         Ok(())
     }
 
@@ -984,11 +1351,7 @@ mod tests {
         let config = Arc::new(config);
         let store = crate::store::Store::connect(&config).await?;
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
-        let state = Arc::new(AppState {
-            config: config.clone(),
-            store,
-            dispatcher,
-        });
+        let state = Arc::new(AppState::assemble(config.clone(), store, dispatcher));
         let router = crate::http::build_router(state, &tokio_util::sync::CancellationToken::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();

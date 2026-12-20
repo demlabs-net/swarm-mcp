@@ -96,6 +96,8 @@ pub(crate) fn fixture_config(state_db_path: &Path) -> Config {
         protected_roles: BTreeSet::new(),
         state_db_path: state_db_path.to_path_buf(),
         rt_roe_doc: None,
+        slc_mcp_url: None,
+        slc_mcp_token: None,
         db_max_connections: 4,
         db_busy_timeout: Duration::from_secs(2),
         operator_hold: false,

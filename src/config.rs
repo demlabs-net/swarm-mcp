@@ -109,6 +109,13 @@ pub struct Config {
     /// `roe_check` tool is exposed to this swarm's roles and re-reads the
     /// file on every call — the guard re-pushes it when the scope changes.
     pub rt_roe_doc: Option<PathBuf>,
+    /// Full streamable-HTTP endpoint of this swarm's SLC MCP server. When set
+    /// together with `slc_mcp_token`, the `coverage_*`/`find_next` tools are
+    /// exposed and engagement ledger state persists as SLC KB documents
+    /// (this process is their single writer, plan M5.1/M5.4).
+    pub slc_mcp_url: Option<Url>,
+    /// Bearer credential for `slc_mcp_url`; never appears in tool payloads.
+    pub slc_mcp_token: Option<Secret>,
     pub db_max_connections: u32,
     pub db_busy_timeout: Duration,
     /// Operator-only safety fence; no model-facing tool may override it.
@@ -717,6 +724,10 @@ impl Config {
                 .map(PathBuf::from),
             db_max_connections: positive(env, "SWARM_DB_MAX_CONNECTIONS")?,
             db_busy_timeout: seconds(env, "SWARM_DB_BUSY_TIMEOUT_SECONDS")?,
+            slc_mcp_url: optional(env, "SWARM_SLC_MCP_URL")
+                .map(|value| parse_http_url("SWARM_SLC_MCP_URL", &value))
+                .transpose()?,
+            slc_mcp_token: optional(env, "SWARM_SLC_MCP_TOKEN").map(Secret::new),
             operator_hold: bool_env(env, "SWARM_OPERATOR_HOLD", true)?,
             quarantine_on_start: bool_env(env, "SWARM_QUARANTINE_ON_START", false)?,
             delivery_generation: env("SWARM_DELIVERY_GENERATION")
@@ -833,6 +844,18 @@ impl Config {
                 path.is_absolute(),
                 "SWARM_RT_ROE_DOC must be absolute when set"
             );
+        }
+        match (&config.slc_mcp_url, &config.slc_mcp_token) {
+            (None, None) => {}
+            (Some(_), Some(token)) => {
+                ensure!(
+                    token.expose().len() >= 16,
+                    "SWARM_SLC_MCP_TOKEN is too short"
+                );
+            }
+            _ => bail!(
+                "SWARM_SLC_MCP_URL and SWARM_SLC_MCP_TOKEN must be configured together"
+            ),
         }
         ensure!(
             config.db_max_connections <= 32,
@@ -1395,6 +1418,32 @@ mod tests {
             load(&env).unwrap().rt_roe_doc,
             Some(PathBuf::from("/etc/rt-roe/rt_dnc.md"))
         );
+    }
+
+    #[test]
+    fn from_env_requires_the_slc_mcp_pair_together() {
+        let mut env = valid_env();
+        assert!(load(&env).unwrap().slc_mcp_url.is_none());
+        assert!(load(&env).unwrap().slc_mcp_token.is_none());
+
+        env.insert("SWARM_SLC_MCP_URL".into(), "http://agent-sales-0:3000/mcp".into());
+        let error = load(&env).unwrap_err().to_string();
+        assert!(error.contains("must be configured together"), "{error}");
+
+        env.insert("SWARM_SLC_MCP_TOKEN".into(), "s".repeat(48));
+        assert_eq!(
+            load(&env).unwrap().slc_mcp_url,
+            Some(Url::parse("http://agent-sales-0:3000/mcp").unwrap())
+        );
+
+        env.insert("SWARM_SLC_MCP_TOKEN".into(), "short".into());
+        let error = load(&env).unwrap_err().to_string();
+        assert!(error.contains("SWARM_SLC_MCP_TOKEN is too short"), "{error}");
+
+        env.insert("SWARM_SLC_MCP_TOKEN".into(), "s".repeat(48));
+        env.insert("SWARM_SLC_MCP_URL".into(), "ftp://agent-sales-0:3000/mcp".into());
+        let error = load(&env).unwrap_err().to_string();
+        assert!(error.contains("SWARM_SLC_MCP_URL must use HTTP(S)"), "{error}");
     }
 
     #[test]

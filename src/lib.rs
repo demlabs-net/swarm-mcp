@@ -1,9 +1,11 @@
 pub mod config;
 pub mod dispatch;
 pub mod http;
+pub mod ledger;
 pub mod mcp;
 pub mod probe;
 pub mod roe;
+pub mod slc;
 pub mod store;
 pub mod telegram;
 
@@ -15,6 +17,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use config::Config;
 use dispatch::Dispatcher;
+use ledger::LedgerState;
 use sqlx::SqlitePool;
 use store::Store;
 
@@ -23,9 +26,28 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub store: Store,
     pub dispatcher: Dispatcher,
+    pub ledger: LedgerState,
 }
 
 impl AppState {
+    /// Build the full state from its parts. The ledger holder pairs
+    /// `slc_mcp_url`/`slc_mcp_token` (config validation guarantees they
+    /// arrive together) into the outbound SLC client.
+    pub fn assemble(config: Arc<Config>, store: Store, dispatcher: Dispatcher) -> Self {
+        let slc = match (&config.slc_mcp_url, &config.slc_mcp_token) {
+            (Some(url), Some(token)) => {
+                Some(slc::SlcClient::new(url.clone(), token.expose().to_string()))
+            }
+            _ => None,
+        };
+        Self {
+            config,
+            store,
+            dispatcher,
+            ledger: LedgerState::new(slc),
+        }
+    }
+
     pub async fn initialize(config: Config) -> anyhow::Result<Self> {
         let config = Arc::new(config);
         let store = Store::connect(&config)
@@ -33,11 +55,7 @@ impl AppState {
             .context("initialize SQLite state store")?;
         let dispatcher = Dispatcher::new(config.clone(), store.clone())
             .context("initialize downstream clients")?;
-        Ok(Self {
-            config,
-            store,
-            dispatcher,
-        })
+        Ok(Self::assemble(config, store, dispatcher))
     }
 
     pub fn pool(&self) -> &SqlitePool {

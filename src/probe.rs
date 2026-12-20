@@ -413,11 +413,7 @@ mod tests {
         let config = Arc::new(config);
         let store = crate::store::Store::connect(&config).await?;
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
-        let state = Arc::new(crate::AppState {
-            config: config.clone(),
-            store,
-            dispatcher,
-        });
+        let state = Arc::new(crate::AppState::assemble(config.clone(), store, dispatcher));
         let router = crate::http::build_router(state, &tokio_util::sync::CancellationToken::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -449,11 +445,7 @@ mod tests {
         let config = Arc::new(config);
         let store = crate::store::Store::connect(&config).await?;
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
-        let state = Arc::new(crate::AppState {
-            config: config.clone(),
-            store,
-            dispatcher,
-        });
+        let state = Arc::new(crate::AppState::assemble(config.clone(), store, dispatcher));
         let router = crate::http::build_router(state, &tokio_util::sync::CancellationToken::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();

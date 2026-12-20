@@ -919,11 +919,7 @@ mod tests {
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())
             .expect("fixture dispatcher");
         (
-            std::sync::Arc::new(AppState {
-                config,
-                store,
-                dispatcher,
-            }),
+            std::sync::Arc::new(AppState::assemble(config, store, dispatcher)),
             path,
         )
     }

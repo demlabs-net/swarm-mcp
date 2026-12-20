@@ -1829,11 +1829,7 @@ mod tests {
         let config = Arc::new(config);
         let store = crate::store::Store::connect(&config).await?;
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
-        let state = Arc::new(AppState {
-            config,
-            store: store.clone(),
-            dispatcher,
-        });
+        let state = Arc::new(AppState::assemble(config, store.clone(), dispatcher));
         let gateway = TelegramGateway::new(state)?;
         Ok((gateway, store, path))
     }
@@ -1862,11 +1858,7 @@ mod tests {
         let config = Arc::new(config);
         let store = crate::store::Store::connect(&config).await?;
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
-        let state = Arc::new(AppState {
-            config,
-            store: store.clone(),
-            dispatcher,
-        });
+        let state = Arc::new(AppState::assemble(config, store.clone(), dispatcher));
         let gateway = TelegramGateway::new(state)?;
         Ok((gateway, store, path))
     }
@@ -2269,11 +2261,11 @@ mod tests {
         let mut config = (*gateway.state.config).clone();
         config.operator_hold = true;
         let config = Arc::new(config);
-        gateway.state = Arc::new(AppState {
-            dispatcher: crate::dispatch::Dispatcher::new(config.clone(), store.clone())?,
-            config,
-            store: store.clone(),
-        });
+        gateway.state = Arc::new(AppState::assemble(
+            config.clone(),
+            store.clone(),
+            crate::dispatch::Dispatcher::new(config, store.clone())?,
+        ));
         gateway.poll_once().await?;
         assert_eq!(store.telegram_update_offset().await?, Some(6));
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dispatches")
@@ -2290,11 +2282,7 @@ mod tests {
         let config = Arc::new(testutil::fixture_config(&path));
         let store = crate::store::Store::connect(&config).await?;
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
-        let state = Arc::new(AppState {
-            config,
-            store,
-            dispatcher,
-        });
+        let state = Arc::new(AppState::assemble(config, store, dispatcher));
         // The fixture has inbound disabled by default.
         assert!(spawn_inbound_worker(state, CancellationToken::new()).is_none());
         testutil::remove_db_files(&path).await;
@@ -2328,11 +2316,7 @@ mod tests {
         let config = Arc::new(config);
         let store = crate::store::Store::connect(&config).await?;
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
-        let state = Arc::new(AppState {
-            config,
-            store,
-            dispatcher,
-        });
+        let state = Arc::new(AppState::assemble(config, store, dispatcher));
         let token = CancellationToken::new();
         let worker = spawn_inbound_worker(state, token.clone()).expect("worker spawned");
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -2388,11 +2372,7 @@ mod tests {
         let config = Arc::new(config);
         let store = crate::store::Store::connect(&config).await?;
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
-        let state = Arc::new(AppState {
-            config,
-            store,
-            dispatcher,
-        });
+        let state = Arc::new(AppState::assemble(config, store, dispatcher));
         let gateway = TelegramGateway::new(state)?;
         let error = gateway.poll_once().await.unwrap_err().to_string();
         assert!(error.contains("getUpdates request failed"), "{error}");
@@ -2616,11 +2596,7 @@ mod tests {
         let config = Arc::new(config.clone());
         let store = crate::store::Store::connect(&config).await?;
         let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
-        let state = Arc::new(AppState {
-            config,
-            store: store.clone(),
-            dispatcher,
-        });
+        let state = Arc::new(AppState::assemble(config, store.clone(), dispatcher));
         let gateway = TelegramGateway::new(state)?;
         Ok((gateway, store, path))
     }
