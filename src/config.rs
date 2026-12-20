@@ -104,6 +104,11 @@ pub struct Config {
     /// The fence is independent of the downstream API's availability.
     pub protected_roles: BTreeSet<String>,
     pub state_db_path: PathBuf,
+    /// Optional absolute path to the rt engagement `RoE` document (a `rt_dnc`
+    /// export with a fenced `machine_enforcement` JSON block). When set, the
+    /// `roe_check` tool is exposed to this swarm's roles and re-reads the
+    /// file on every call — the guard re-pushes it when the scope changes.
+    pub rt_roe_doc: Option<PathBuf>,
     pub db_max_connections: u32,
     pub db_busy_timeout: Duration,
     /// Operator-only safety fence; no model-facing tool may override it.
@@ -706,6 +711,10 @@ impl Config {
             task_service_token,
             protected_roles,
             state_db_path: PathBuf::from(required(env, "SWARM_STATE_DB_PATH")?),
+            rt_roe_doc: env("SWARM_RT_ROE_DOC")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
             db_max_connections: positive(env, "SWARM_DB_MAX_CONNECTIONS")?,
             db_busy_timeout: seconds(env, "SWARM_DB_BUSY_TIMEOUT_SECONDS")?,
             operator_hold: bool_env(env, "SWARM_OPERATOR_HOLD", true)?,
@@ -819,6 +828,12 @@ impl Config {
             config.state_db_path.is_absolute(),
             "SWARM_STATE_DB_PATH must be absolute"
         );
+        if let Some(path) = &config.rt_roe_doc {
+            ensure!(
+                path.is_absolute(),
+                "SWARM_RT_ROE_DOC must be absolute when set"
+            );
+        }
         ensure!(
             config.db_max_connections <= 32,
             "SWARM_DB_MAX_CONNECTIONS must not exceed 32"
@@ -1360,6 +1375,25 @@ mod tests {
         assert_eq!(
             config.dispatch_sources("developer"),
             vec!["manager", "lead-developer"]
+        );
+    }
+
+    #[test]
+    fn from_env_gates_the_rt_roe_doc_on_absolute_paths() {
+        let mut env = valid_env();
+        assert_eq!(load(&env).unwrap().rt_roe_doc, None);
+        env.insert("SWARM_RT_ROE_DOC".into(), "  ".into());
+        assert_eq!(load(&env).unwrap().rt_roe_doc, None);
+        env.insert("SWARM_RT_ROE_DOC".into(), "etc/rt-roe/rt_dnc.md".into());
+        let error = load(&env).unwrap_err().to_string();
+        assert!(
+            error.contains("SWARM_RT_ROE_DOC must be absolute"),
+            "{error}"
+        );
+        env.insert("SWARM_RT_ROE_DOC".into(), "/etc/rt-roe/rt_dnc.md".into());
+        assert_eq!(
+            load(&env).unwrap().rt_roe_doc,
+            Some(PathBuf::from("/etc/rt-roe/rt_dnc.md"))
         );
     }
 

@@ -3,6 +3,7 @@ pub mod dispatch;
 pub mod http;
 pub mod mcp;
 pub mod probe;
+pub mod roe;
 pub mod store;
 pub mod telegram;
 

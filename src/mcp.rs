@@ -20,6 +20,7 @@ use crate::{
         DispatchArgs, EnableMessagingArgs, MessageAllArgs, MessageArgs, TelegramReplyArgs,
         ToolOutcome, parse_arguments, render_template,
     },
+    roe::RoeCheckArgs,
 };
 
 #[derive(Clone)]
@@ -242,8 +243,66 @@ impl RoleMcp {
                 &[],
             ),
         ));
+        if config.rt_roe_doc.is_some() {
+            tools.push(tool(
+                "roe_check",
+                "Authorize a target (host/IP) and optionally a shell command against the machine-readable Rules of Engagement BEFORE acting. Fail-closed: a missing, unreadable, or malformed RoE document refuses with ROE_CONFIG_MISSING — never treat absence as permission. Returns separate target/time (and command) decisions with reason codes (IN_SCOPE/OUT_OF_SCOPE/FORBIDDEN_DESTINATION/SENSITIVE_TLD/NOT_IN_SCOPE/BLACKOUT_WINDOW/OUTSIDE_TESTING_WINDOW/FORBIDDEN_COMMAND/OK) and an overall allowed verdict. The network layer enforces the same document independently; this gate is for deciding, not for bypassing.",
+                object_schema(
+                    &json!({
+                        "target": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 253,
+                            "description": "Host name, IP, or CIDR to authorize. URL and host:port forms collapse to the host."
+                        },
+                        "command": {
+                            "type": "string",
+                            "maxLength": 4000,
+                            "description": "Optional shell command tested against forbidden_command_patterns."
+                        }
+                    }),
+                    &["target"],
+                ),
+            ));
+        }
         tools.sort_by(|left, right| left.name.cmp(&right.name));
         tools
+    }
+
+    /// `roe_check` handler (plan M4.6). The engagement `RoE` document is read
+    /// fresh on every call — the rt-roe-guard re-pushes it when the scope
+    /// changes and a cached policy must never outlive that push. An unreadable
+    /// or machine-block-less document still answers (fail-closed refusal with
+    /// `ROE_CONFIG_MISSING`) rather than erroring: the decision itself is the
+    /// product of this tool.
+    fn roe_check(&self, args: RoeCheckArgs) -> ToolOutcome {
+        let Some(path) = self.state.config.rt_roe_doc.as_ref() else {
+            return ToolOutcome {
+                value: json!({"error": "SWARM_RT_ROE_DOC is not configured"}),
+                is_error: true,
+            };
+        };
+        let (doc_text, roe_doc) = match std::fs::read_to_string(path) {
+            Ok(text) => (
+                Some(text),
+                json!({"path": path.display().to_string(), "status": "loaded"}),
+            ),
+            Err(error) => (
+                None,
+                json!({
+                    "path": path.display().to_string(),
+                    "status": "unreadable",
+                    "detail": error.to_string(),
+                }),
+            ),
+        };
+        let mut value =
+            crate::roe::roe_check(doc_text.as_deref(), &args.target, args.command.as_deref());
+        value["roe_doc"] = roe_doc;
+        ToolOutcome {
+            value,
+            is_error: false,
+        }
     }
 
     fn resources(&self) -> Vec<Resource> {
@@ -505,6 +564,10 @@ impl ServerHandler for RoleMcp {
                     Err(outcome) => outcome,
                 }
             }
+            "roe_check" => match parse_arguments::<RoeCheckArgs>(request.arguments) {
+                Ok(args) => self.roe_check(args),
+                Err(outcome) => outcome,
+            },
             _ => unreachable!("tool availability was checked above"),
         };
         Ok(tool_result(outcome).into())
@@ -710,6 +773,66 @@ mod tests {
             .into_iter()
             .map(|resource| resource.uri)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn roe_check_is_gated_by_config_and_fail_closed_on_missing_doc() -> anyhow::Result<()>
+    {
+        // Default fixture config: no RoE document -> the tool is not offered.
+        let (plain, _) = role_mcp("manager").await?;
+        assert!(!tool_names(&plain).contains(&"roe_check".to_string()));
+
+        let db = testutil::temp_db_path("roe");
+        let doc = db.with_extension("md");
+        let mut config = testutil::fixture_config(&db);
+        config.rt_roe_doc = Some(doc.clone());
+        let config = Arc::new(config);
+        let store = crate::store::Store::connect(&config).await?;
+        let dispatcher = crate::dispatch::Dispatcher::new(config.clone(), store.clone())?;
+        let state = Arc::new(AppState {
+            config,
+            store,
+            dispatcher,
+        });
+        let mcp = RoleMcp::new(state, "manager".to_string());
+        assert!(tool_names(&mcp).contains(&"roe_check".to_string()));
+
+        // Configured path but missing file: the fail-closed refusal is the
+        // product — answered, not errored.
+        let outcome = mcp.roe_check(RoeCheckArgs {
+            target: "target.example".into(),
+            command: None,
+        });
+        assert!(!outcome.is_error);
+        assert_eq!(outcome.value["allowed"], json!(false));
+        assert_eq!(
+            outcome.value["target"]["reason_code"],
+            json!("ROE_CONFIG_MISSING")
+        );
+        assert_eq!(outcome.value["roe_doc"]["status"], json!("unreadable"));
+
+        std::fs::write(
+            &doc,
+            "```json\n{\"machine_enforcement\": {\"in_scope\": [\"target.example\"], \
+             \"forbidden_command_patterns\": [\"reboot\"]}}\n```\n",
+        )?;
+        let outcome = mcp.roe_check(RoeCheckArgs {
+            target: "target.example".into(),
+            command: Some("reboot now".into()),
+        });
+        assert_eq!(outcome.value["target"]["reason_code"], json!("IN_SCOPE"));
+        assert_eq!(
+            outcome.value["command"]["reason_code"],
+            json!("FORBIDDEN_COMMAND")
+        );
+        assert_eq!(outcome.value["allowed"], json!(false));
+        let outcome = mcp.roe_check(RoeCheckArgs {
+            target: "off.example".into(),
+            command: None,
+        });
+        assert_eq!(outcome.value["target"]["reason_code"], json!("NOT_IN_SCOPE"));
+        assert_eq!(outcome.value["roe_doc"]["status"], json!("loaded"));
+        Ok(())
     }
 
     #[tokio::test]
