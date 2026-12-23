@@ -6,7 +6,7 @@ use rmcp::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
         Implementation, JsonObject, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
         ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-        ResourceContents, ServerCapabilities, ServerInfo, Tool, ToolAnnotations,
+        ResourceContents, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -808,8 +808,8 @@ impl RoleMcp {
 }
 
 impl ServerHandler for RoleMcp {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
@@ -1653,7 +1653,7 @@ mod tests {
     #[tokio::test]
     async fn call_tool_and_read_resource_via_live_router() -> anyhow::Result<()> {
         let (base, config, path) = spawn_live_router().await?;
-        let client = rmcp::model::ClientInfo::new(
+        let client = rmcp::model::ClientConfig::new(
             rmcp::model::ClientCapabilities::default(),
             rmcp::model::Implementation::new("mcp-e2e", env!("CARGO_PKG_VERSION")),
         )
@@ -1739,10 +1739,46 @@ mod tests {
         Ok(())
     }
 
+    /// Клиент на протоколе 2026-07-28 (server/discover → Discover) обязан получать
+    /// SEP-2549 cache-хинты в cacheable-ответах: rmcp 3.16 подставляет ttlMs=0 /
+    /// cacheScope=private, если обработчик их не задал (до 3.16 это давало
+    /// «ListToolsResult cacheScope/ttlMs Field required» у клиентов на mcp 2.3+).
+    #[tokio::test]
+    async fn modern_2026_client_gets_cache_hints_on_tools_and_resources() -> anyhow::Result<()> {
+        use rmcp::ClientServiceExt as _;
+        let (base, config, path) = spawn_live_router().await?;
+        let client = rmcp::model::ClientConfig::new(
+            rmcp::model::ClientCapabilities::default(),
+            rmcp::model::Implementation::new("mcp-2026", env!("CARGO_PKG_VERSION")),
+        )
+        .serve_with_lifecycle(
+            rmcp::transport::StreamableHttpClientTransport::with_client(
+                reqwest::Client::builder().build()?,
+                rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+                    format!("{base}/mcp/manager"),
+                )
+                .auth_header(config.agents["manager"].mcp_token.expose()),
+            ),
+            rmcp::service::ClientLifecycleMode::Discover {
+                preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await?;
+        let tools = client.peer().list_tools(None).await?;
+        assert_eq!(tools.ttl_ms, Some(0));
+        assert_eq!(tools.cache_scope, Some(rmcp::model::CacheScope::Private));
+        let resources = client.peer().list_resources(None).await?;
+        assert_eq!(resources.ttl_ms, Some(0));
+        assert_eq!(resources.cache_scope, Some(rmcp::model::CacheScope::Private));
+        client.cancel().await?;
+        testutil::remove_db_files(&path).await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn executor_client_gets_its_own_resources() -> anyhow::Result<()> {
         let (base, config, path) = spawn_live_router().await?;
-        let manager = rmcp::model::ClientInfo::new(
+        let manager = rmcp::model::ClientConfig::new(
             rmcp::model::ClientCapabilities::default(),
             rmcp::model::Implementation::new("mcp-e2e-manager", env!("CARGO_PKG_VERSION")),
         )
@@ -1769,7 +1805,7 @@ mod tests {
         );
         manager.cancel().await?;
 
-        let client = rmcp::model::ClientInfo::new(
+        let client = rmcp::model::ClientConfig::new(
             rmcp::model::ClientCapabilities::default(),
             rmcp::model::Implementation::new("mcp-e2e", env!("CARGO_PKG_VERSION")),
         )

@@ -4,7 +4,7 @@ use anyhow::{Context, bail, ensure};
 use rmcp::{
     ServiceExt,
     model::{
-        ClientCapabilities, ClientInfo, Implementation, ReadResourceRequestParams, ResourceContents,
+        ClientCapabilities, ClientConfig, Implementation, ReadResourceRequestParams, ResourceContents,
     },
     transport::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
@@ -198,7 +198,7 @@ async fn catalog(
         StreamableHttpClientTransportConfig::with_uri(endpoint(config, base_url, role))
             .auth_header(agent.mcp_token.expose()),
     );
-    let client = ClientInfo::new(
+    let client = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("swarm-mcp-probe", env!("CARGO_PKG_VERSION")),
     )
@@ -238,7 +238,7 @@ async fn read_json_resource(
         StreamableHttpClientTransportConfig::with_uri(endpoint(config, base_url, role))
             .auth_header(agent.mcp_token.expose()),
     );
-    let client = ClientInfo::new(
+    let client = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("swarm-mcp-probe", env!("CARGO_PKG_VERSION")),
     )

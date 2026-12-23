@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use rmcp::{
     ServiceExt,
-    model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation},
+    model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation},
     transport::{
         StreamableHttpClientTransport,
         streamable_http_client::StreamableHttpClientTransportConfig,
@@ -77,7 +77,7 @@ impl SlcClient {
             StreamableHttpClientTransportConfig::with_uri(self.url.as_str())
                 .auth_header(self.token.as_str()),
         );
-        let client = ClientInfo::new(
+        let client = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("swarm-mcp-ledger", env!("CARGO_PKG_VERSION")),
         )
@@ -214,7 +214,7 @@ pub(crate) mod test_support {
         ErrorData as McpError, RoleServer, ServerHandler,
         model::{
             CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
-            ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+            ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
         },
         service::RequestContext,
         transport::streamable_http_server::{
@@ -239,8 +239,8 @@ pub(crate) mod test_support {
     }
 
     impl ServerHandler for MockSlc {
-        fn get_info(&self) -> ServerInfo {
-            ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
                 .with_server_info(Implementation::new("mock-slc", "test"))
         }
 
