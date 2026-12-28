@@ -461,6 +461,7 @@ impl Dispatcher {
                 &targets,
                 idempotency_key.as_deref(),
                 &fingerprint,
+                correlation_id.as_deref(),
             )
             .await
         {
@@ -716,6 +717,7 @@ impl Dispatcher {
                 &targets,
                 idempotency_key.as_deref(),
                 &fingerprint,
+                correlation_id.as_deref(),
             )
             .await
         {
@@ -829,6 +831,7 @@ impl Dispatcher {
                 &targets,
                 idempotency_key.as_deref(),
                 &fingerprint,
+                correlation_id.as_deref(),
             )
             .await
         {
@@ -947,6 +950,7 @@ impl Dispatcher {
                 &targets,
                 idempotency_key.as_deref(),
                 &fingerprint,
+                correlation_id.as_deref(),
             )
             .await
         {
@@ -1071,6 +1075,7 @@ impl Dispatcher {
                 &targets,
                 Some(&idempotency_key),
                 &fingerprint,
+                None,
             )
             .await
         {
@@ -2607,6 +2612,7 @@ impl Dispatcher {
         targets: &[String],
         idempotency_key: Option<&str>,
         fingerprint: &str,
+        correlation_id: Option<&str>,
     ) -> Option<ToolOutcome> {
         match self
             .store
@@ -2617,6 +2623,7 @@ impl Dispatcher {
                 targets,
                 idempotency_key,
                 fingerprint,
+                correlation_id,
                 self.config.rate_limit,
                 self.config.rate_window,
                 self.config.duplicate_window,
